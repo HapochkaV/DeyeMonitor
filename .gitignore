@@ -1,0 +1,11 @@
+/target
+/release
+*.log
+*.tmp
+*.bak
+config.json
+profiles.json
+*.pfx
+.env
+/.idea
+/.vscode
