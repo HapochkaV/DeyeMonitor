@@ -52,6 +52,17 @@ pub fn bar(monitor: usize) -> HWND {
         bar
     }
 }
+fn bar_exposed(bar: HWND, r: &RECT) -> bool {
+    unsafe {
+        [1, 2, 3].into_iter().any(|n| {
+            let h = WindowFromPoint(POINT {
+                x: r.left + (r.right - r.left) * n / 4,
+                y: (r.top + r.bottom) / 2,
+            });
+            h == bar || (!h.is_null() && GetAncestor(h, GA_ROOT) == bar)
+        })
+    }
+}
 pub fn bounds(bar: HWND) -> Option<Area> {
     unsafe {
         let mut r = RECT::default();
@@ -69,7 +80,8 @@ pub fn bounds(bar: HWND) -> Option<Area> {
         let screen = m.rcMonitor;
         let f = GetForegroundWindow();
         let mut fr = RECT::default();
-        if f != bar
+        if !bar_exposed(bar, &r)
+            && f != bar
             && f != GetDesktopWindow()
             && f != GetShellWindow()
             && GetWindowRect(f, &mut fr) != 0
@@ -118,12 +130,13 @@ impl Layout {
             }
         }
     }
-    pub fn measure(&self, hwnd: HWND, area: Area) -> Option<Area> {
+    pub fn measure(&self, hwnd: HWND, area: Area, own: HWND) -> Option<Area> {
         let api = self.automation.as_ref()?;
         unsafe {
             let root = api.ElementFromHandle(Handle(hwnd)).ok()?;
             let request = api.CreateCacheRequest().ok()?;
             request.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+            request.AddProperty(UIA_NativeWindowHandlePropertyId).ok()?;
             let nodes = root
                 .FindAllBuildCache(
                     TreeScope_Descendants,
@@ -133,7 +146,19 @@ impl Layout {
                 .ok()?;
             let mut ranges = vec![];
             for n in 0..nodes.Length().ok()? {
-                let r = nodes.GetElement(n).ok()?.CachedBoundingRectangle().ok()?;
+                let Ok(node) = nodes.GetElement(n) else {
+                    continue;
+                };
+                if !own.is_null()
+                    && node
+                        .CachedNativeWindowHandle()
+                        .is_ok_and(|handle| handle.0 == own)
+                {
+                    continue;
+                }
+                let Ok(r) = node.CachedBoundingRectangle() else {
+                    continue;
+                };
                 if r.bottom <= area.y || r.top >= area.y + area.h || r.right - r.left >= area.w - 2
                 {
                     continue;

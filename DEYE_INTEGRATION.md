@@ -27,6 +27,8 @@ These estimates change with load, battery conditions and SOC accuracy.
 
 ## Register map
 
+DeyeMonitor opens one TCP connection per poll and closes it between polls. With automatic reconnection enabled, the app waits 850 ms and retries once if the first read times out. A persistent timeout means the logger did not reply in time. It does not indicate a grid outage.
+
 Each poll uses two sequential Modbus RTU FC03 requests wrapped in Solarman V5, covering 150–191 and 79–80. Register 80 is unused. The client checks frame length, sequence, serial, checksum, slave ID, byte count and CRC before accepting a sample.
 
 | Register | Reading | Conversion |

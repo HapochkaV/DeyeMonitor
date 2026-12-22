@@ -25,6 +25,8 @@ Choose one row, two rows, compact values or a per-metric layout. A width or heig
 
 Under **General**, monitor 0 is the primary taskbar. Other indices refer to secondary taskbars. The widget can align to either end of a free space. Offsets are constrained to keep system controls clear. The preview and Windows text renderer may differ slightly.
 
+DeyeMonitor attaches to the taskbar when possible so you can still see readings while Start or Search is open. If Windows prevents attachment, the widget uses a separate window.
+
 If the widget disappears, check **Hide widget** and look for the tray icon, including hidden icons. Full-screen applications, auto-hide or a crowded taskbar can temporarily hide it. Try Minimal or reduce spacing. Launching DeyeMonitor again opens settings for the existing instance.
 
 ## Share a layout

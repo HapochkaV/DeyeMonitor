@@ -16,21 +16,21 @@ DeyeMonitor reads a compatible Deye hybrid inverter over your local network. Kee
 
 ## Why use it?
 
-- **See what changed.** Click the widget to review the last hour of battery charge, home load, battery power and grid availability. Gaps show when readings were unavailable.
+- **See what changed.** Click the widget to check whether the grid is ON or OFF. Three charts show battery charge, home load and battery power for up to the last hour. Hover over a line for details. Gaps show when readings were unavailable.
 - **Stay local.** The app connects directly to a Solarman V5 logger. It works without internet access, a cloud account or a separate server.
 - **Monitor safely.** The only Modbus operation is reading holding registers (FC03). DeyeMonitor cannot change inverter settings or control charging.
 - **Make the space count.** Pick from 19 metrics, reorder them, set thresholds and show each one only when it matters. Save layouts as JSON profiles.
 - **Get a heads-up.** Choose separate alerts for grid outages, grid recovery, battery thresholds and logger connectivity.
-- **Keep it lightweight.** The native Rust widget uses Windows GDI. The settings window runs only while open. The executable is about 6.3 MiB.
+- **Keep it lightweight.** The native Rust widget uses Windows GDI. The settings window runs only while open.
 
 ## Get started
 
 | Windows 11 x64 | Best for |
 | --- | --- |
-| [Download the installer](https://github.com/HapochkaV/DeyeMonitor/releases/download/v0.1.1/DeyeMonitor-Setup.exe) | Install for your Windows user and launch from Start. |
-| [Download the portable ZIP](https://github.com/HapochkaV/DeyeMonitor/releases/download/v0.1.1/DeyeMonitor-Portable.zip) | Extract the entire archive to a writable folder and run `DeyeMonitor.exe`. |
+| [Download the installer](https://github.com/HapochkaV/DeyeMonitor/releases/download/v0.1.2/DeyeMonitor-Setup.exe) | Install for your Windows user and launch from Start. |
+| [Download the portable ZIP](https://github.com/HapochkaV/DeyeMonitor/releases/download/v0.1.2/DeyeMonitor-Portable.zip) | Extract the entire archive to a writable folder and run `DeyeMonitor.exe`. |
 
-The binaries are unsigned. [Release notes and SHA-256 checksums](https://github.com/HapochkaV/DeyeMonitor/releases/tag/v0.1.1) are available on GitHub.
+The binaries are unsigned. [Release notes and SHA-256 checksums](https://github.com/HapochkaV/DeyeMonitor/releases/tag/v0.1.2) are available on GitHub.
 
 1. Launch the app. To switch from Russian to English, select **Общие → English**. No restart is needed.
 2. Open **Connection**. To try the interface without hardware, enable **Simulate without contacting the inverter**.
@@ -47,7 +47,7 @@ All screenshots use simulated readings. The **DEMO** label is always visible in 
 
 At 75% charge, a 14.4 kWh pack holds about 10.8 kWh. With a 20% reserve, about 7.92 kWh is available. The dashboard shows both figures so you can see how much energy is usable before reaching your reserve.
 
-![Statistics with an hour of simulated charge, load, battery power and grid history](docs/screenshots/statistics.png)
+![Grid status and three charts showing simulated battery charge, home load and battery power](docs/screenshots/statistics.png)
 
 ### Build your own widget
 

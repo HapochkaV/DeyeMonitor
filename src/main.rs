@@ -114,6 +114,7 @@ fn log(msg: &str) {
 fn poll(shared: Shared, rx: Receiver<Command>) {
     let mut device = Logger::default();
     let mut failures = 0u32;
+    let mut retry = false;
     let mut demo_start = Instant::now();
     let mut wait = Duration::ZERO;
     let mut earliest = Instant::now();
@@ -128,6 +129,7 @@ fn poll(shared: Shared, rx: Receiver<Command>) {
             Ok(Command::Reconnect) => {
                 device = Logger::default();
                 failures = 0;
+                retry = false;
                 demo_start = Instant::now();
                 wait = Duration::from_millis(350);
                 continue;
@@ -152,6 +154,24 @@ fn poll(shared: Shared, rx: Receiver<Command>) {
             wait = Duration::ZERO;
             continue;
         }
+        // A single lost response should not create a false power event. Retry only
+        // a receive timeout, once, on a new socket. Commands can cancel the wait.
+        if let Err(ref e) = data
+            && !retry
+            && failures == 0
+            && c.reconnect
+            && !c.demo
+            && protocol::timed_out(e)
+        {
+            log(&format!("{e}, retrying once"));
+            retry = true;
+            wait = Duration::from_millis(850);
+            continue;
+        }
+        if retry && data.is_ok() {
+            log("read recovered on retry");
+        }
+        retry = false;
         let now = state.now();
         if let Err(ref e) = data {
             if failures == 0 {

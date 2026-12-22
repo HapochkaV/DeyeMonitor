@@ -3,6 +3,7 @@ struct Dialog {
     cfg: Config,
     snap: engine::Snapshot,
     received: Instant,
+    history_offset: u64,
     view: ui::UiState,
     font: String,
 }
@@ -23,6 +24,7 @@ impl eframe::App for Dialog {
                 Ok(Message::Data(s)) => {
                     self.snap = *s;
                     self.received = Instant::now();
+                    self.history_offset = 0;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(_) => {
@@ -66,8 +68,30 @@ impl eframe::App for Dialog {
                 .insert(egui::FontFamily::Name("preview".into()), list);
             ctx.set_fonts(fonts);
         }
+        // Keep the time axis accurate when the next poll is delayed or disabled.
+        let elapsed = self.received.elapsed().as_secs();
+        if elapsed > self.history_offset {
+            let delta = elapsed - self.history_offset;
+            for (age, _) in &mut snap.history {
+                *age = age.saturating_add(delta);
+            }
+            snap.history.retain(|(age, _)| *age <= 3600);
+            self.history_offset = elapsed;
+        }
         let age = snap.age;
-        snap.age = age.map(|age| age + self.received.elapsed().as_secs());
+        snap.age = age.map(|age| age + elapsed);
+        if snap.online
+            && snap
+                .age
+                .is_some_and(|a| a > (cfg.connection.interval * 3).max(10))
+        {
+            snap.online = false;
+            snap.stale = true;
+            snap.runtime = None;
+            snap.charge_time = None;
+            snap.remaining = None;
+            snap.available = None;
+        }
         let refresh = self.view.show(ui, cfg, snap);
         snap.age = age;
         if refresh || *cfg != prev {
@@ -245,6 +269,7 @@ pub fn run() {
                 cfg: Config::default(),
                 snap: Default::default(),
                 received: Instant::now(),
+                history_offset: 0,
                 view: ui::UiState::default(),
                 font: String::new(),
             }))

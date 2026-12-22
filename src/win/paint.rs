@@ -275,10 +275,15 @@ pub fn show(hwnd: HWND, c: &Config, cells: &[Cell], free: Area) -> bool {
             SourceConstantAlpha: p.opacity,
             AlphaFormat: AC_SRC_ALPHA as _,
         };
+        // Child positions use the parent client area, while the layout uses screen pixels.
+        let mut position = origin;
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
+            ScreenToClient(GetParent(hwnd), &mut position);
+        }
         let result = UpdateLayeredWindow(
             hwnd,
             null_mut(),
-            &origin,
+            &position,
             &SIZE { cx: w, cy: h },
             dc,
             &POINT::default(),

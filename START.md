@@ -1,4 +1,4 @@
-# DeyeMonitor 0.1.1 for Windows 11 x64
+# DeyeMonitor 0.1.2 for Windows 11 x64
 
 DeyeMonitor displays readings from a compatible single-phase Deye hybrid inverter on your taskbar. It reads data locally and cannot change inverter settings.
 

@@ -9,7 +9,6 @@ use std::{
 
 #[derive(Default)]
 pub struct Logger {
-    socket: Option<(SocketAddr, TcpStream)>,
     sequence: u8,
 }
 
@@ -133,6 +132,24 @@ fn read_until(mut socket: &TcpStream, mut buf: &mut [u8], end: Instant) -> io::R
     Ok(())
 }
 
+fn rx_error(e: io::Error) -> String {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) || e.raw_os_error() == Some(10060)
+    {
+        return "TCP RX timeout".into();
+    }
+    format!("TCP RX: {e}")
+}
+
+pub fn timed_out(error: &str) -> bool {
+    matches!(
+        error,
+        "FC03 @150: TCP RX timeout" | "FC03 @79: TCP RX timeout"
+    )
+}
+
 fn exchange(
     mut socket: &TcpStream,
     c: &Connection,
@@ -149,12 +166,12 @@ fn exchange(
         .map_err(|e| format!("TCP TX: {e}"))?;
     let mut buf = [0; 256];
     loop {
-        read_until(socket, &mut buf[..3], end).map_err(|e| format!("TCP RX: {e}"))?;
+        read_until(socket, &mut buf[..3], end).map_err(rx_error)?;
         let n = 13 + usize::from(u16::from_le_bytes([buf[1], buf[2]]));
         if buf[0] != 0xa5 || n > buf.len() {
             return Err("Solarman V5: invalid header".into());
         }
-        read_until(socket, &mut buf[3..n], end).map_err(|e| format!("TCP RX: {e}"))?;
+        read_until(socket, &mut buf[3..n], end).map_err(rx_error)?;
         if let Some(values) = decode(&buf[..n], c, seq, block)? {
             return Ok(values);
         }
@@ -163,17 +180,15 @@ fn exchange(
 
 impl Logger {
     pub fn read(&mut self, c: &Connection) -> Result<Reading, String> {
-        let previous = self.socket.take();
         let ip = c.ip.trim().parse().map_err(|_| "Invalid IP")?;
         let addr = SocketAddr::new(ip, c.port);
         if c.port == 0 || c.serial == 0 || !(1..=247).contains(&c.slave) {
             return Err("Invalid port, logger SN or Modbus ID".into());
         }
         let timeout = Duration::from_secs(c.timeout.clamp(1, 60));
-        let stream = match previous {
-            Some((a, s)) if a == addr => s,
-            _ => TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("TCP: {e}"))?,
-        };
+        // V5 loggers can forward a different client's replies to an idle socket.
+        // Keep one connection for the two reads, then release the slot between polls.
+        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("TCP: {e}"))?;
         let mut poll = |block: Block| {
             self.sequence = self.sequence.wrapping_add(1);
             exchange(&stream, c, self.sequence, block, timeout)
@@ -181,9 +196,7 @@ impl Logger {
         };
         let live = poll(Block::Live)?;
         let hz = poll(Block::Frequency)?;
-        let data = telemetry(&live, hz[0])?;
-        self.socket = Some((addr, stream));
-        Ok(data)
+        telemetry(&live, hz[0])
     }
 }
 
@@ -320,6 +333,46 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_timeout_from_crc_or_disconnect() {
+        assert_eq!(
+            rx_error(io::Error::from_raw_os_error(10060)),
+            "TCP RX timeout"
+        );
+        assert!(timed_out("FC03 @150: TCP RX timeout"));
+        assert!(!timed_out("FC03 @150: CRC"));
+        assert!(!timed_out(&rx_error(io::ErrorKind::UnexpectedEof.into())));
+    }
+    #[test]
+    fn releases_logger_between_complete_polls() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let c = Connection {
+            ip: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            ..connection()
+        };
+        let server = std::thread::spawn(move || {
+            for soc in [63, 64] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut packet = [0; 36];
+                socket.read_exact(&mut packet).unwrap();
+                let mut regs = [0; 42];
+                regs[34] = soc;
+                socket.write_all(&frame(packet[5], &regs)).unwrap();
+                socket.read_exact(&mut packet).unwrap();
+                socket.write_all(&frame(packet[5], &[5000, 0])).unwrap();
+                assert_eq!(socket.read(&mut packet).unwrap(), 0);
+            }
+        });
+        let mut logger = Logger::default();
+        for soc in [63., 64.] {
+            assert_eq!(logger.read(&c).unwrap().soc, Some(soc));
+        }
+        server.join().unwrap();
+    }
+    #[test]
     fn tcp_polls_survive_fragmentation_and_reconnect_after_disconnect() {
         use std::net::TcpListener;
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -357,7 +410,7 @@ mod tests {
         });
         let mut log = Logger::default();
         assert!(log.read(&c).is_err());
-        assert!(log.socket.is_none());
+
         let data = log.read(&c).unwrap();
         assert_eq!(data.soc, Some(62.));
         assert_eq!(data.grid, Some(true));

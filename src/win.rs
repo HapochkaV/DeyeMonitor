@@ -45,6 +45,77 @@ fn raise_widget(widget: HWND) -> bool {
         ) != 0
     }
 }
+// The shell can move the entire taskbar above ordinary topmost windows
+// during Start and Search. Keep a separate child surface inside that band.
+// Our top-level window remains the stable tray owner across Explorer restarts.
+#[derive(Default)]
+struct Surface {
+    child: HWND,
+    retry: Option<Instant>,
+}
+impl Surface {
+    fn detach(&mut self) {
+        if !self.child.is_null() {
+            unsafe {
+                if IsWindow(self.child) != 0
+                    && GetWindowThreadProcessId(self.child, null_mut()) == GetCurrentThreadId()
+                {
+                    DestroyWindow(self.child);
+                }
+            }
+            self.child = null_mut();
+        }
+    }
+    fn choose(&mut self, owner: HWND, bar: HWND) -> HWND {
+        unsafe {
+            if !self.child.is_null() {
+                if !bar.is_null()
+                    && IsWindow(self.child) != 0
+                    && GetParent(self.child) == bar
+                    && GetWindowThreadProcessId(self.child, null_mut()) == GetCurrentThreadId()
+                {
+                    return self.child;
+                }
+                self.detach();
+                self.retry = None;
+            }
+            if bar.is_null() || self.retry.is_some_and(|due| Instant::now() < due) {
+                return owner;
+            }
+            let h = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                CLASS,
+                w!("DeyeMonitor.Widget"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if !h.is_null() {
+                SetWindowLongW(h, GWL_STYLE, WS_CHILD as i32);
+                SetParent(h, bar);
+                if GetParent(h) == bar {
+                    self.child = h;
+                    return h;
+                }
+                DestroyWindow(h);
+            }
+            self.retry = Some(Instant::now() + Duration::from_secs(5));
+            owner
+        }
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
 const CLASS: *const u16 = w!("DeyeMonitor.Taskbar.1");
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const CALLBACK: u32 = WM_APP + 1;
@@ -163,6 +234,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     0,
                 );
                 1
+            }
+            WM_CLOSE | WM_DESTROY if hwnd != HWND_APP.load(Ordering::Relaxed) => {
+                if msg == WM_CLOSE {
+                    DestroyWindow(hwnd);
+                }
+                Windows::wake();
+                0
             }
             WM_CLOSE => {
                 PostMessageW(hwnd, ACTION, 9, 0);
@@ -370,12 +448,29 @@ impl Platform for Windows {
             }
             SetTimer(hwnd, 1, 1000, None);
             Self::wake();
-            let layout = area::Layout::new();
+            // UI Automation can call back into the child via WM_GETOBJECT.
+            // Never wait for it on the thread pumping the taskbar messages.
+            let (request, reader) = mpsc::sync_channel::<(usize, area::Area, usize)>(1);
+            let (result, updates) = mpsc::channel();
+            let geometry = thread::spawn(move || {
+                let layout = area::Layout::new();
+                while let Ok((id, b, child)) = reader.recv() {
+                    let measured = layout.measure(id as HWND, b, child as HWND);
+                    if result.send((id, b, measured)).is_err() {
+                        break;
+                    }
+                    Windows::wake();
+                }
+            });
+            let mut measured_for = None;
             let mut region = None;
             let mut last_bar = None;
             let mut next = Instant::now();
             let mut last = None;
             let mut visible = false;
+            let mut surface = Surface::default();
+            let mut target = hwnd;
+            let mut last_good = Instant::now();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 if msg.message == created {
@@ -460,11 +555,44 @@ impl Platform for Windows {
                 }
                 let bar = area::bar(c.monitor);
                 let bounds = area::bounds(bar);
+                let selected = surface.choose(hwnd, bar);
+                if selected != target {
+                    if target == hwnd {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                    target = selected;
+                    last = None;
+                    last_bar = None;
+                    visible = false;
+                }
                 let fg = GetForegroundWindow();
                 let key = (bar, bounds, fg);
-                let reposition = last_bar != Some(key) || Instant::now() >= next;
-                if reposition {
-                    region = bounds.and_then(|b| layout.measure(bar, b));
+                if measured_for != Some((bar, bounds)) {
+                    region = None;
+                    measured_for = Some((bar, bounds));
+                    last_bar = None;
+                }
+                while let Ok((id, b, measured)) = updates.try_recv() {
+                    if id != bar as usize || Some(b) != bounds {
+                        continue;
+                    }
+                    if measured.is_some() {
+                        region = measured;
+                        last_good = Instant::now();
+                    } else {
+                        // Tolerate a single missing UIA snapshot during a shell animation.
+                        if last_good.elapsed() > Duration::from_secs(7) {
+                            region = None
+                        }
+                        next = Instant::now() + Duration::from_secs(1);
+                    }
+                }
+                if (last_bar != Some(key) || Instant::now() >= next)
+                    && let Some(b) = bounds
+                    && request
+                        .try_send((bar as usize, b, surface.child as usize))
+                        .is_ok()
+                {
                     last_bar = Some(key);
                     next = Instant::now() + Duration::from_secs(5);
                 }
@@ -497,28 +625,58 @@ impl Platform for Windows {
                     c.profile().clone(),
                 );
                 if last.as_ref() != Some(&new) {
-                    let show = region.is_some_and(|free| {
-                        !c.hidden && !new.1.is_empty() && paint::show(hwnd, &c, &new.1, free)
-                    });
-                    if visible && !show {
-                        ShowWindow(hwnd, SW_HIDE);
+                    let mut show = false;
+                    if let Some(free) = region
+                        && !c.hidden
+                        && !new.1.is_empty()
+                    {
+                        show = paint::show(target, &c, &new.1, free);
+                        if !show && target != hwnd {
+                            surface.detach();
+                            surface.retry = Some(Instant::now() + Duration::from_secs(15));
+                            target = hwnd;
+                            last_bar = None;
+                            show = paint::show(hwnd, &c, &new.1, free);
+                        }
+                    }
+                    if !show {
+                        ShowWindow(target, SW_HIDE);
                     }
                     visible = show;
                     last = Some(new);
                 }
-                // Check even when telemetry and layout have not changed.
-                if visible
-                    && (IsWindowVisible(hwnd) == 0 || covered_by_bar(hwnd, bar))
-                    && !raise_widget(hwnd)
-                {
-                    visible = false;
-                    last = None;
+                if visible {
+                    let restore = if target == hwnd {
+                        (IsWindowVisible(target) == 0 || covered_by_bar(target, bar))
+                            && !raise_widget(target)
+                    } else {
+                        (IsWindowVisible(target) == 0 || !GetWindow(target, GW_HWNDPREV).is_null())
+                            && SetWindowPos(
+                                target,
+                                HWND_TOP,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            ) == 0
+                    };
+                    if restore {
+                        visible = false;
+                        last = None;
+                    }
                 }
                 let had_icon = tray.active;
                 tray.update(c.tray || !visible, &tip, events, &c);
                 if had_icon != tray.active {
                     last_bar = None;
                 }
+            }
+            drop(request);
+            drop(updates);
+            surface.detach();
+            if geometry.is_finished() {
+                let _ = geometry.join();
             }
             HWND_APP.store(null_mut(), Ordering::Relaxed);
             if tray.active {

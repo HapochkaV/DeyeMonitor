@@ -236,7 +236,12 @@ fn connection(ui: &mut Ui, c: &mut Config, s: &Snapshot, l: Lang) -> bool {
             }
         });
         if !s.error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &s.error);
+            if crate::protocol::timed_out(&s.error) {
+                ui.colored_label(ui.visuals().error_fg_color,l.t("Логгер не ответил вовремя. Проверьте Wi-Fi и другие подключения к логгеру.","Logger response timed out. Check Wi-Fi and other clients using the logger."));
+                hint(ui, &s.error);
+            } else {
+                ui.colored_label(ui.visuals().error_fg_color, &s.error);
+            }
         }
         ui.checkbox(
             &mut a.demo,
@@ -424,160 +429,297 @@ fn sample(id: usize, r: &Reading) -> Option<f32> {
     match id {
         0 => r.soc,
         6 => r.battery,
-        10 => r.grid.map(|v| if v { 1. } else { 0. }),
         13 => r.load,
         _ => None,
     }
-    .map(|v| v as _)
+    .map(|x| x as f32)
+}
+fn grid_state(s: &Snapshot) -> &'static str {
+    match (s.online && !s.stale, s.reading.grid) {
+        (true, Some(true)) => "ON",
+        (true, Some(false)) => "OFF",
+        _ => "—",
+    }
 }
 
-fn chart(ui: &mut Ui, id: usize, s: &Snapshot, color: Color32, _l: Lang) {
-    let (outer, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
-    if !ui.is_rect_visible(outer) {
+fn grid_badge(ui: &mut Ui, s: &Snapshot, l: Lang) {
+    let text = grid_state(s);
+    let color = match text {
+        "ON" => accent(ui),
+        "OFF" => ui.visuals().error_fg_color,
+        _ => muted(ui),
+    };
+    Frame::new()
+        .inner_margin(Margin::symmetric(10, 4))
+        .corner_radius(7)
+        .fill(color.gamma_multiply(0.12))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{}   {text}", l.t("Сеть", "Grid")))
+                    .size(14.)
+                    .color(color)
+                    .strong(),
+            );
+        });
+}
+fn range_label(age: u64, l: Lang) -> String {
+    match age {
+        0 => l.t("Сейчас", "Now").into(),
+        1..60 => format!("−{}", l.seconds(age)),
+        3600 => l.t("−1 ч", "−1 h").into(),
+        _ if age.is_multiple_of(60) => format!("−{} {}", age / 60, l.t("мин", "min")),
+        _ => format!("−{}:{:02}", age / 60, age % 60),
+    }
+}
+
+fn axis_value(v: f32, id: usize) -> String {
+    if id == 0 {
+        format!("{v:.0}%")
+    } else if v.abs() >= 1000. {
+        format!("{:.2} kW", v / 1000.)
+    } else {
+        format!("{v:.0} W")
+    }
+}
+fn limits(id: usize, min: f32, max: f32) -> (f32, f32) {
+    if id == 0 {
+        return (0., 100.);
+    }
+    let step = match (max - min).abs() {
+        x if x <= 100. => 25.,
+        x if x <= 500. => 100.,
+        x if x <= 2000. => 250.,
+        x if x <= 5000. => 500.,
+        _ => 1000.,
+    };
+    let lo = (min / step).floor() * step;
+    let hi = (max / step).ceil() * step;
+    if hi - lo < step * 1.5 {
+        (
+            (lo - step).max(if id == 13 && min >= 0. {
+                0.
+            } else {
+                f32::NEG_INFINITY
+            }),
+            hi + step,
+        )
+    } else {
+        (lo, hi)
+    }
+}
+fn fill_curve(p: &Painter, points: &[Pos2], bottom: f32, color: Color32) {
+    if points.len() < 2 {
         return;
     }
-    let area = outer.shrink(2.);
-    let p = ui.painter();
-    let stroke = Stroke::new(1., muted(ui).gamma_multiply(0.23));
-    for k in 0..=4 {
-        let x = area.left() + area.width() * (k as f32 / 4.);
-        p.vline(x, area.y_range(), stroke);
-    }
-    p.hline(area.x_range(), area.bottom(), stroke);
-    let (lo, hi) = match id {
-        0 => (0., 100.),
-        10 => (0., 1.),
-        _ => s
-            .history
-            .iter()
-            .filter_map(|(_, r)| sample(id, r))
-            .fold((0_f32, 1_f32), |(a, b), v| (a.min(v), b.max(v))),
-    };
-    let y = |v: f32| area.bottom() - area.height() * ((v - lo) / (hi - lo));
-    if lo < 0. {
-        p.hline(area.x_range(), y(0.), stroke);
-    }
-    let mut last: Option<Pos2> = None;
-    let mut line = Vec::new();
-    let mut selected = None;
-    let hover = response.hover_pos();
-    let mut nearest = f32::MAX;
-    for &(age, ref r) in &s.history {
-        if let Some(v) = sample(id, r) {
-            let point = pos2(area.right() - area.width() * (age as f32 / 3600.), y(v));
-            if let Some(mouse) = hover {
-                let dx = (point.x - mouse.x).abs();
-                if dx < nearest {
-                    nearest = dx;
-                    selected = Some((age, point, v));
-                }
-            }
-            if id == 10
-                && let Some(prev) = last
-                && prev.y != point.y
-            {
-                line.push(pos2(point.x, prev.y));
-            }
-            line.push(point);
-            last = Some(point);
-        } else if !line.is_empty() {
-            if let Some(prev) = last {
-                p.circle_filled(prev, 1.8, color);
-            }
-            p.add(Shape::line(
-                std::mem::take(&mut line),
-                Stroke::new(1.8, color),
-            ));
-            last = None;
+    let mut mesh = Mesh::default();
+    for (i, &point) in points.iter().enumerate() {
+        mesh.colored_vertex(point, color.gamma_multiply(0.25));
+        mesh.colored_vertex(pos2(point.x, bottom), color.gamma_multiply(0.012));
+        let n = (i * 2) as u32;
+        if n >= 2 {
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n, n - 1, n + 1);
         }
     }
-    if let Some(pt) = last {
-        p.add(Shape::line(line, Stroke::new(1.8, color)));
-        p.circle_filled(pt, 2.5, color);
-    }
-    if let Some((age, pt, v)) = selected {
-        p.circle_filled(pt, 3.5, color);
-        let value = match id {
-            0 => format!("{v:.0}%"),
-            10 => {
-                if v > 0. {
-                    "ON".to_owned()
-                } else {
-                    "OFF".to_owned()
-                }
+    p.add(Shape::mesh(mesh));
+    p.add(Shape::line(points.to_vec(), Stroke::new(1.9, color)));
+}
+// Preserve outages, and leave isolated readings in the numeric summary.
+// Each line requires two actual samples and uses elapsed time on the x axis.
+fn segments(id: usize, s: &Snapshot, interval: u64) -> Vec<Vec<(u64, f32)>> {
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    let mut prev = None;
+    for (age, r) in &s.history {
+        let v = sample(id, r);
+        if v.is_none()
+            || prev.is_some_and(|before: u64| before.saturating_sub(*age) > (interval * 3).max(10))
+        {
+            if line.len() >= 2 {
+                out.push(std::mem::take(&mut line));
             }
-            _ => format!("{v:.0} W"),
-        };
-        response.on_hover_text(format!("−{}:{:02}   {value}", age / 60, age % 60));
+            line.clear();
+        }
+        if let Some(v) = v {
+            line.push((*age, v));
+        }
+        prev = Some(*age);
     }
+    if line.len() >= 2 {
+        out.push(line);
+    }
+    out
 }
 
+fn chart(ui: &mut Ui, id: usize, s: &Snapshot, color: Color32, l: Lang, interval: u64) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 58.), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter_at(rect);
+    let subtle = muted(ui);
+    let lines = segments(id, s, interval);
+    let Some((oldest, _)) = s.history.first() else {
+        return;
+    };
+    if lines.is_empty() || *oldest == 0 {
+        let msg = if !s.online || sample(id, &s.reading).is_none() {
+            l.t("Нет свежих данных", "No fresh readings")
+        } else {
+            l.t("Ждём следующий замер", "Waiting for the next reading")
+        };
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::proportional(12.),
+            subtle,
+        );
+        return;
+    }
+    let (min, max) = lines
+        .iter()
+        .flatten()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), (_, v)| {
+            (a.min(*v), b.max(*v))
+        });
+    let (lo, hi) = limits(id, min, max);
+    let plot = Rect::from_min_max(rect.min + vec2(1., 6.), rect.max - vec2(61., 6.));
+    if plot.width() < 8. {
+        return;
+    }
+    let y = |v: f32| plot.bottom() - (v - lo) / (hi - lo) * plot.height();
+    for (v, opacity) in [(hi, 0.17), ((hi + lo) * 0.5, 0.095), (lo, 0.17)] {
+        p.hline(
+            plot.x_range(),
+            y(v),
+            Stroke::new(1., subtle.gamma_multiply(opacity)),
+        );
+    }
+    for v in [hi, lo] {
+        p.text(
+            pos2(rect.right(), y(v)),
+            Align2::RIGHT_CENTER,
+            axis_value(v, id),
+            FontId::proportional(11.),
+            subtle,
+        );
+    }
+    if lo < 0. && hi > 0. {
+        p.hline(
+            plot.x_range(),
+            y(0.),
+            Stroke::new(1., subtle.gamma_multiply(0.42)),
+        );
+    }
+    let mut hover = None;
+    for line in lines {
+        let mut points = Vec::with_capacity(line.len());
+        for &(age, v) in &line {
+            let x = plot.right() - age as f32 / (*oldest as f32) * plot.width();
+            points.push(pos2(x, y(v)));
+        }
+        fill_curve(&p, &points, plot.bottom(), color);
+        if let Some(cur) = response.hover_pos()
+            && cur.x >= points[0].x - 1.
+            && cur.x <= points.last().unwrap().x + 1.
+        {
+            let nearest = points
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (a.x - cur.x).abs().total_cmp(&(b.x - cur.x).abs()))
+                .unwrap()
+                .0;
+            hover = Some((points[nearest], line[nearest]));
+        }
+    }
+    if let Some((point, (age, value))) = hover {
+        p.vline(
+            point.x,
+            plot.y_range(),
+            Stroke::new(1., color.gamma_multiply(0.65)),
+        );
+        let unit = if id == 0 { "%" } else { "W" };
+        response.on_hover_text(format!("{}   ·   {value:.0} {unit}", range_label(age, l)));
+    }
+}
 fn stats(ui: &mut Ui, c: &Config, s: &Snapshot, l: Lang) {
     let display = |id| {
-        let (v, u) = format_metric(id, c, s);
-        format!("{v} {u}")
-    };
-    let colors = if ui.visuals().dark_mode {
-        [
-            [61, 210, 178],
-            [108, 177, 250],
-            [247, 175, 87],
-            [164, 165, 252],
-        ]
-    } else {
-        [[0, 126, 99], [26, 100, 185], [174, 89, 3], [96, 88, 198]]
+        let (value, unit) = format_metric(id, c, s);
+        if unit.is_empty() {
+            value
+        } else {
+            format!("{value} {unit}")
+        }
     };
     if s.stale || !s.error.is_empty() {
         ui.colored_label(
             ui.visuals().warn_fg_color,
             l.t(
-                "Нет свежих данных. Откройте раздел «Подключение» для диагностики.",
-                "No fresh data. See Connection for diagnostics.",
+                "Нет свежих данных. Проверьте подключение к логгеру.",
+                "No fresh readings. Check the logger connection.",
             ),
         );
     }
-    hint(
-        ui,
-        l.t(
-            "За последний час   ·   Наведите курсор на график для просмотра значений",
-            "Last hour   ·   Hover over a chart to inspect samples",
-        ),
-    );
-    for row in [[0, 13], [6, 10]] {
-        ui.columns(2, |cols| {
-            for (column, id) in cols.iter_mut().zip(row) {
-                card(column, |ui| {
-                    let idx = match id {
-                        0 => 0,
-                        13 => 1,
-                        6 => 2,
-                        _ => 3,
-                    };
-                    let color = if s.stale {
-                        muted(ui)
-                    } else if id == 6 && s.reading.charging() {
-                        rgb(colors[0])
-                    } else if id == 10 && s.reading.grid == Some(false) {
-                        ui.visuals().error_fg_color
-                    } else {
-                        rgb(colors[idx])
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        let name = match id {
-                            0 => l.t("Заряд", "SOC"),
-                            13 => l.t("Дом", "Load"),
-                            6 => l.t("Батарея", "Battery"),
-                            _ => l.t("Сеть", "Grid"),
-                        };
-                        ui.label(RichText::new(name).color(muted(ui)).size(13.));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(display(id)).color(color).strong().size(18.));
-                        });
-                    });
-                    chart(ui, id, s, color, l);
-                });
-            }
+    let duration = s.history.first().map_or(0, |(age, _)| *age);
+    let label_width = if ui.available_width() < 490. {
+        109.
+    } else {
+        133.
+    };
+    let colors = if ui.visuals().dark_mode {
+        [[64, 213, 173], [108, 177, 250], [255, 175, 94]]
+    } else {
+        [[0, 127, 106], [35, 104, 198], [182, 90, 16]]
+    };
+    ui.add_space(4.);
+    for (i, id) in [0, 13, 6].into_iter().enumerate() {
+        card(ui, |ui| {
+            let color = if s.stale { muted(ui) } else { rgb(colors[i]) };
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(label_width, 58.),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_width(label_width);
+                        ui.add_space(3.);
+                        hint(
+                            ui,
+                            [
+                                l.t("Заряд батареи", "Battery charge"),
+                                l.t("Нагрузка дома", "Home load"),
+                                l.t("Мощность АКБ", "Battery power"),
+                            ][i],
+                        );
+                        ui.label(
+                            RichText::new(display(id))
+                                .size(if label_width < 120. { 18. } else { 21. })
+                                .strong()
+                                .color(color),
+                        );
+                    },
+                );
+                chart(ui, id, s, color, l, c.connection.interval);
+            });
         });
+    }
+    if duration >= 2 {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.), Sense::hover());
+        let left = r.left() + 13. + label_width + ui.spacing().item_spacing.x;
+        let right = r.right() - 74.;
+        for (x, align, age) in [
+            (left, Align2::LEFT_CENTER, duration),
+            ((left + right) / 2., Align2::CENTER_CENTER, duration / 2),
+            (right, Align2::RIGHT_CENTER, 0),
+        ] {
+            ui.painter().text(
+                pos2(x, r.center().y),
+                align,
+                range_label(age, l),
+                FontId::proportional(11.),
+                muted(ui),
+            );
+        }
     }
     card(ui, |ui| {
         let ids = [1, 3, 2, 4, 5, 9, 7, 8, 14, 11, 12, 18, 15, 16, 17];
@@ -597,8 +739,8 @@ fn stats(ui: &mut Ui, c: &Config, s: &Snapshot, l: Lang) {
     hint(
         ui,
         l.t(
-            "≈ Оценка по SOC и средней мощности. Прочерк означает отсутствие данных.",
-            "≈ Estimate based on SOC and average power. A dash indicates missing data.",
+            "До 1 ч истории  ·  Наведите курсор на линию для просмотра замера.  ≈ Оценка.",
+            "Up to 1 hour of history  ·  Hover over a line to inspect a reading.  ≈ Estimate.",
         ),
     );
 }
@@ -1397,6 +1539,7 @@ impl UiState {
         CentralPanel::default().frame(Frame::new().fill(base(ui)).inner_margin(16)).show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label(RichText::new(names[self.page]).size(22.).strong());
+                if self.page==0{grid_badge(ui,s,l);}
                 if c.connection.demo {ui.label(RichText::new(" DEMO ").strong().color(Color32::BLACK).background_color(Color32::from_rgb(255,194,92)));}
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     if self.page==0{if let Some(age)=s.age{hint(ui,format!("{} {}",l.t("Давность","Age"),l.seconds(age)));}}
@@ -1435,6 +1578,49 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_requires_a_fresh_grid_reading() {
+        let mut s = Snapshot {
+            online: true,
+            ..Default::default()
+        };
+        assert_eq!(grid_state(&s), "—");
+        s.reading.grid = Some(false);
+        assert_eq!(grid_state(&s), "OFF");
+        s.reading.grid = Some(true);
+        assert_eq!(grid_state(&s), "ON");
+        s.stale = true;
+        assert_eq!(grid_state(&s), "—");
+    }
+    #[test]
+    fn plots_need_real_lines_and_keep_gaps() {
+        let r = Reading {
+            load: Some(10.),
+            ..Default::default()
+        };
+        let mut s = Snapshot {
+            history: vec![(80, r)],
+            ..Default::default()
+        };
+        assert!(segments(13, &s, 5).is_empty());
+        s.history.extend([
+            (75, r),
+            (70, Reading::default()),
+            (65, r),
+            (60, r),
+            (5, r),
+            (0, r),
+        ]);
+        let lines = segments(13, &s, 5);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|v| v.len() == 2));
+        assert!(segments(6, &s, 5).is_empty());
+        assert!(segments(10, &s, 5).is_empty());
+        for value in [-2300., 0., 2500.] {
+            let (lo, hi) = limits(6, value, value);
+            assert!(lo < value && hi > value)
+        }
+    }
     #[test]
     fn drag_order_and_transfer() {
         let mut c = Config::default();
